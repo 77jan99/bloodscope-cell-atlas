@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Check,
+  Camera,
   ChevronRight,
   CircleAlert,
   CircleHelp,
@@ -18,8 +19,10 @@ import {
   ShieldCheck,
   Upload,
   X,
+  Volume2,
 } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent } from "react";
+import { inferBloodSmear } from "../lib/roboflow.server";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -48,6 +51,15 @@ type SampleCell = {
   y: number;
   r: number;
   kind: "rbc" | "wbc" | "platelet";
+};
+
+type ScanRecord = { id: number; date: string; rbc: number; wbc: number; platelet: number; source: string };
+type Detection = { x: number; y: number; width: number; height: number; class: string; confidence: number };
+const HISTORY_KEY = "hemolens.scan-history.v1";
+const flashcards = {
+  rbc: { name: "Red blood cell", note: "Erythrocytes carry oxygen using hemoglobin. Their appearance varies with stain, focus, and preparation." },
+  wbc: { name: "White blood cell", note: "Leukocytes are immune cells. A broad class label cannot identify a subtype or establish a diagnosis." },
+  platelet: { name: "Platelet", note: "Platelets are small cell fragments involved in clotting. Their apparent size depends strongly on image scale." },
 };
 
 const sampleCells: SampleCell[] = [
@@ -85,7 +97,7 @@ const sampleCells: SampleCell[] = [
   { x: 340, y: 103, r: 4, kind: "platelet" },
 ];
 
-function MicroscopeField({ annotated = false }: { annotated?: boolean }) {
+function MicroscopeField({ annotated = false, onCellClick }: { annotated?: boolean; onCellClick?: (kind: SampleCell["kind"]) => void }) {
   return (
     <svg
       aria-label={
@@ -176,6 +188,12 @@ function MicroscopeField({ annotated = false }: { annotated?: boolean }) {
                 strokeWidth="1.4"
                 strokeDasharray={cell.kind === "platelet" ? "2 2" : "none"}
                 opacity=".92"
+                className={onCellClick ? "cell-hotspot" : undefined}
+                role={onCellClick ? "button" : undefined}
+                tabIndex={onCellClick ? 0 : undefined}
+                aria-label={onCellClick ? `Explain ${flashcards[cell.kind].name}` : undefined}
+                onClick={() => onCellClick?.(cell.kind)}
+                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onCellClick?.(cell.kind); }}
               />
             )}
           </g>
@@ -203,6 +221,32 @@ function Index() {
   const [sampleScanned, setSampleScanned] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [quality, setQuality] = useState<string | null>(null);
+  const [detections, setDetections] = useState<Detection[]>([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [imageSize, setImageSize] = useState({ width: 1, height: 1 });
+  const [selectedCell, setSelectedCell] = useState<SampleCell["kind"] | null>(null);
+  const [history, setHistory] = useState<ScanRecord[]>([]);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [language, setLanguage] = useState<"en" | "hi" | "ta">("en");
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [gameStarted, setGameStarted] = useState(false);
+  const [gameCell, setGameCell] = useState<SampleCell["kind"]>("rbc");
+  const [gameScore, setGameScore] = useState(0);
+  const [gameTime, setGameTime] = useState(30);
+  const cameraRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  useEffect(() => {
+    try { setHistory(JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]") as ScanRecord[]); } catch { setHistory([]); }
+  }, []);
+  useEffect(() => {
+    if (!gameStarted || gameTime <= 0) return;
+    const timer = window.setTimeout(() => setGameTime((time) => time - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [gameStarted, gameTime]);
+  useEffect(() => () => { streamRef.current?.getTracks().forEach((track) => track.stop()); }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -222,7 +266,27 @@ function Index() {
     setPreviewUrl(url);
     setSampleReady(false);
     setSampleScanned(false);
-    setNotice("Image preview is local to this page. Live detection is not connected yet.");
+    setDetections([]);
+    const image = new Image();
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 96; canvas.height = 96;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(image, 0, 0, 96, 96);
+      const pixels = ctx.getImageData(0, 0, 96, 96).data;
+      let mean = 0; let square = 0; let edges = 0; let count = 0;
+      for (let y = 1; y < 95; y += 2) for (let x = 1; x < 95; x += 2) {
+        const i = (y * 96 + x) * 4; const lum = .2126 * pixels[i]! + .7152 * pixels[i + 1]! + .0722 * pixels[i + 2]!;
+        const left = i - 8; const up = i - 96 * 4;
+        mean += lum; square += lum * lum; edges += Math.abs(lum - (.2126 * pixels[left]! + .7152 * pixels[left + 1]! + .0722 * pixels[left + 2]!)) + Math.abs(lum - (.2126 * pixels[up]! + .7152 * pixels[up + 1]! + .0722 * pixels[up + 2]!)); count++;
+      }
+      mean /= count; const contrast = Math.sqrt(Math.max(0, square / count - mean * mean)); const edge = edges / count;
+      const flags = [mean < 55 ? "low lighting" : mean > 225 ? "overexposure" : null, contrast < 24 ? "low contrast" : null, edge < 12 ? "soft focus / low detail" : null].filter(Boolean);
+      setQuality(flags.length ? `Image quality check: ${flags.join(", ")}. Try a brighter, sharper, evenly stained field.` : "Image quality check: brightness, contrast, and visible detail look reasonable. This is a basic image check, not a diagnostic validation.");
+    };
+    image.src = url;
+    setNotice("Image loaded locally. Configure a server-side Roboflow API key to run model inference.");
   };
 
   const handleDrop = (event: DragEvent<HTMLLabelElement>) => {
@@ -239,16 +303,46 @@ function Index() {
     setNotice("Sample field loaded. Its boxes and counts are illustrative demo data.");
   };
 
-  const runAnalysis = () => {
+  const runAnalysis = async () => {
     if (selectedFile) {
-      setNotice(
-        "Your image is previewed locally. Connect the Roboflow model to run detections on uploaded images.",
-      );
+      setIsAnalyzing(true);
+      try {
+        const image = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1] ?? ""); reader.onerror = () => reject(new Error("Could not read image")); reader.readAsDataURL(selectedFile); });
+        const result = await inferBloodSmear({ data: { image } });
+        if (result.error) { setNotice(`${result.error} Your image stays in this browser; no sample values are substituted.`); setDetections([]); }
+        else { setDetections(result.predictions); setNotice(`Roboflow returned ${result.predictions.length} detections. Research output only; not a clinical result.`); }
+      } catch { setNotice("Inference could not be reached. Your image stays local and no counts were substituted."); setDetections([]); }
+      finally { setIsAnalyzing(false); }
       return;
     }
     setSampleScanned(true);
     setNotice("Illustrative sample annotations shown below — not a model response or diagnosis.");
+    const record = { id: Date.now(), date: new Date().toLocaleString(), rbc: 18, wbc: 3, platelet: 6, source: "Illustrative sample" };
+    setHistory((old) => { const next = [record, ...old].slice(0, 20); localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); return next; });
   };
+
+  const startCamera = async () => {
+    try { const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); streamRef.current = stream; setCameraOn(true); if (cameraRef.current) cameraRef.current.srcObject = stream; }
+    catch { setNotice("Camera permission was unavailable. You can still use the framing guide with a clip-on lens."); }
+  };
+  const askAssistant = () => {
+    const text = question.trim().toLowerCase();
+    const en = text.includes("platelet") ? "Platelets are small cell fragments that help form clots. This learning assistant cannot interpret a patient sample." : text.includes("white") || text.includes("wbc") ? "White blood cells are immune cells. A broad image label cannot establish a subtype or diagnosis." : "Red blood cells carry oxygen. Their appearance depends on staining and image quality; this demo is for learning only.";
+    const hi = text.includes("platelet") ? "प्लेटलेट छोटे कोशिका खंड हैं जो रक्त का थक्का बनाने में मदद करते हैं। यह केवल शैक्षिक जानकारी है।" : "लाल रक्त कोशिकाएँ हीमोग्लोबिन के माध्यम से ऑक्सीजन ले जाती हैं। यह उपकरण निदान नहीं करता।";
+    const ta = text.includes("platelet") ? "பிளேட்லெட்டுகள் இரத்த உறைதலுக்கு உதவும் சிறிய செல் துண்டுகள். இது கல்விக்கான தகவல் மட்டுமே." : "சிவப்பு இரத்த அணுக்கள் ஹீமோகுளோபின் மூலம் ஆக்சிஜனை எடுத்துச் செல்கின்றன. இது நோயறிதல் கருவி அல்ல.";
+    const result = language === "hi" ? hi : language === "ta" ? ta : en; setAnswer(result);
+    if ("speechSynthesis" in window) { window.speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(result); utterance.lang = language === "hi" ? "hi-IN" : language === "ta" ? "ta-IN" : "en-US"; window.speechSynthesis.speak(utterance); }
+  };
+  const speakQuestion = () => {
+    type Recognition = { lang: string; onresult: (event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onerror: () => void; start: () => void };
+    const SpeechRecognition = (window as Window & { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition }).SpeechRecognition ?? (window as Window & { webkitSpeechRecognition?: new () => Recognition }).webkitSpeechRecognition;
+    if (!SpeechRecognition) { setNotice("Speech recognition is not supported in this browser. Type your question instead."); return; }
+    const recognition = new SpeechRecognition(); recognition.lang = language === "hi" ? "hi-IN" : language === "ta" ? "ta-IN" : "en-US";
+    recognition.onresult = (event) => { const transcript = event.results[0]?.[0]?.transcript; if (transcript) setQuestion(transcript); };
+    recognition.onerror = () => setNotice("Microphone speech recognition was unavailable. You can type your question instead."); recognition.start();
+  };
+  const startGame = () => { setGameScore(0); setGameTime(30); setGameStarted(true); setGameCell(sampleCells[Math.floor(Math.random() * sampleCells.length)]!.kind); };
+  const answerGame = (kind: SampleCell["kind"]) => { if (!gameStarted || gameTime <= 0) return; if (kind === gameCell) setGameScore((score) => score + 1); setGameCell(sampleCells[Math.floor(Math.random() * sampleCells.length)]!.kind); };
 
   return (
     <main className="lab-shell">
@@ -335,7 +429,8 @@ function Index() {
             <div className={`viewfinder ${isDragging ? "viewfinder--dragging" : ""}`}>
               {previewUrl ? (
                 <div className="uploaded-preview">
-                  <img src={previewUrl} alt={`Local preview of ${selectedFile?.name ?? "uploaded microscope image"}`} />
+                  <img src={previewUrl} alt={`Local preview of ${selectedFile?.name ?? "uploaded microscope image"}`} onLoad={(event) => setImageSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
+                  {detections.map((detection, index) => <button className="detection-box" type="button" key={`${detection.class}-${index}`} style={{ left: `${(detection.x - detection.width / 2) / imageSize.width * 100}%`, top: `${(detection.y - detection.height / 2) / imageSize.height * 100}%`, width: `${detection.width / imageSize.width * 100}%`, height: `${detection.height / imageSize.height * 100}%` }} onClick={() => setNotice(`${detection.class}: ${(detection.confidence * 100).toFixed(1)}% model confidence. This score is not clinical certainty.`)} aria-label={`${detection.class}, ${(detection.confidence * 100).toFixed(1)} percent confidence`} />)}
                   <div className="preview-badge"><FileImage size={13} /> LOCAL PREVIEW</div>
                   <button
                     className="remove-image"
@@ -351,7 +446,7 @@ function Index() {
                 </div>
               ) : sampleReady ? (
                 <div className="sample-image-wrap">
-                  <MicroscopeField annotated={sampleScanned} />
+                  <MicroscopeField annotated={sampleScanned} onCellClick={setSelectedCell} />
                   <div className="sample-image-top"><span className="sample-live-dot" /> {sampleScanned ? "DEMO ANNOTATIONS" : "REFERENCE FIELD"}</div>
                   <span className="field-corner field-corner--tl" /><span className="field-corner field-corner--tr" />
                   <span className="field-corner field-corner--bl" /><span className="field-corner field-corner--br" />
@@ -386,8 +481,8 @@ function Index() {
               aria-label="Upload microscope image"
             />
             <div className="scan-actions">
-              <button className="button button--scan" type="button" onClick={runAnalysis}>
-                <ScanLine size={16} /> {selectedFile ? "Check analysis status" : sampleScanned ? "Refresh sample view" : "Run sample scan"}
+              <button className="button button--scan" type="button" onClick={runAnalysis} disabled={isAnalyzing}>
+                <ScanLine size={16} /> {isAnalyzing ? "Analyzing…" : selectedFile ? "Run cell detection" : sampleScanned ? "Refresh sample view" : "Run sample scan"}
               </button>
               <button className="button button--quiet" type="button" onClick={() => fileInputRef.current?.click()}>
                 <Upload size={15} /> Upload image
@@ -396,6 +491,8 @@ function Index() {
             </div>
             <div className="scan-disclaimer"><CircleAlert size={14} /> Demo annotations are illustrative and are not model output, medical advice, or a diagnosis.</div>
             {notice && <p className="inline-notice" role="status">{notice}</p>}
+            {quality && selectedFile && <p className="inline-notice" role="status">{quality}</p>}
+            {selectedCell && sampleScanned && <div className="cell-explainer"><b>{flashcards[selectedCell].name}</b><span>Illustrative confidence: sample only · no model score</span><p>{flashcards[selectedCell].note}</p><button type="button" onClick={() => setSelectedCell(null)}>Close</button></div>}
           </div>
 
           <aside className="results-card" aria-label="Sample detection summary">
@@ -405,9 +502,9 @@ function Index() {
             </div>
             <p className="results-note">{sampleScanned ? "Example counts below are static demo content — not detections from the model." : "A visual tour of the three cell classes in this public research dataset."}</p>
             <div className="cell-legend">
-              <div className="legend-row"><span className="legend-symbol legend-symbol--rbc"><span /></span><span className="legend-name">Red blood cells<small>ERYTHROCYTES</small></span><strong>{sampleScanned ? "18" : "RBC"}</strong></div>
-              <div className="legend-row"><span className="legend-symbol legend-symbol--wbc"><span /></span><span className="legend-name">White blood cells<small>LEUKOCYTES</small></span><strong>{sampleScanned ? "3" : "WBC"}</strong></div>
-              <div className="legend-row"><span className="legend-symbol legend-symbol--plt"><span /></span><span className="legend-name">Platelets<small>THROMBOCYTES</small></span><strong>{sampleScanned ? "6" : "PLT"}</strong></div>
+              <div className="legend-row"><span className="legend-symbol legend-symbol--rbc"><span /></span><span className="legend-name">Red blood cells<small>ERYTHROCYTES</small></span><strong>{detections.length ? detections.filter((d) => /red|rbc|erythro/i.test(d.class)).length : sampleScanned ? "18" : "RBC"}</strong></div>
+              <div className="legend-row"><span className="legend-symbol legend-symbol--wbc"><span /></span><span className="legend-name">White blood cells<small>LEUKOCYTES</small></span><strong>{detections.length ? detections.filter((d) => /white|wbc|leukocyte/i.test(d.class)).length : sampleScanned ? "3" : "WBC"}</strong></div>
+              <div className="legend-row"><span className="legend-symbol legend-symbol--plt"><span /></span><span className="legend-name">Platelets<small>THROMBOCYTES</small></span><strong>{detections.length ? detections.filter((d) => /platelet|thrombocyte/i.test(d.class)).length : sampleScanned ? "6" : "PLT"}</strong></div>
             </div>
             <div className="results-footer">
               <div className="results-footer__status"><span className="results-footer__dot" /> {sampleScanned ? "DEMO COMPLETE" : "READY TO EXPLORE"}</div>
@@ -420,6 +517,43 @@ function Index() {
             </div>
           </aside>
         </div>
+
+        <div className="feature-grid" aria-label="Learning tools">
+          <section className="feature-card">
+            <div className="feature-kicker"><Check size={15}/> QUALITY GATE</div><h3>Check the image first</h3>
+            <p>Uploads are checked in your browser for lighting, contrast, and visible detail before a scan.</p>
+            <small>{quality ?? "Upload an image to see its quality check."}</small>
+          </section>
+          <section className="feature-card">
+            <div className="feature-kicker"><Camera size={15}/> PHONE MICROSCOPE</div><h3>Frame with a clip-on lens</h3>
+            <p>Use the rear camera, centre the smear in the circle, and adjust focus until cell edges are crisp.</p>
+            <div className="camera-guide"><div className="camera-reticle">CENTRE SMEAR</div>{cameraOn && <video ref={cameraRef} autoPlay playsInline muted aria-label="Live microscope camera"/>}</div>
+            <button className="feature-button" type="button" onClick={cameraOn ? () => { streamRef.current?.getTracks().forEach((track) => track.stop()); streamRef.current = null; setCameraOn(false); } : startCamera}>{cameraOn ? "Stop camera" : "Start camera guide"}</button>
+          </section>
+          <section className="feature-card">
+            <div className="feature-kicker"><Activity size={15}/> SCAN HISTORY</div><h3>Compare saved sample runs</h3>
+            <p>History stays in this browser. Sample values are illustrative; uploads without model results are not added.</p>
+            {history.length ? <div className="history-list">{history.slice(0, 5).map((item) => <div className="history-row" key={item.id}><span>{item.date}<small>{item.source}</small></span><b>RBC {item.rbc} · WBC {item.wbc} · PLT {item.platelet}</b></div>)}</div> : <small>No scans saved yet. Run the sample scan to add a clearly labelled demo entry.</small>}
+            {history.length > 0 && <div className="trend-bars" aria-label="Recent illustrative sample counts">{history.slice(0, 8).reverse().map((item) => <span key={item.id} title={`${item.date}: RBC ${item.rbc}, WBC ${item.wbc}, platelets ${item.platelet}`} style={{height:`${Math.max(18, item.rbc * 3)}px`}} />)}</div>}
+          </section>
+          <section className="feature-card">
+            <div className="feature-kicker"><Volume2 size={15}/> CYTOLOGY ASSISTANT</div><h3>Ask in your language</h3>
+            <p>Learning answers are built in; browser speech reads them aloud without a paid AI token.</p>
+            <div className="assistant-controls"><select aria-label="Assistant language" value={language} onChange={(e) => setLanguage(e.target.value as "en" | "hi" | "ta")}><option value="en">English</option><option value="hi">हिन्दी</option><option value="ta">தமிழ்</option></select><input value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="Ask about a blood cell" onKeyDown={(e) => {if(e.key === "Enter") askAssistant();}}/><button className="feature-button" type="button" onClick={speakQuestion}>Speak</button><button className="feature-button" type="button" onClick={askAssistant}>Ask & read</button></div>
+            {answer && <p className="assistant-answer" lang={language === "hi" ? "hi" : language === "ta" ? "ta" : "en"}>{answer}</p>}
+          </section>
+          <section className="feature-card feature-card--wide">
+            <div className="feature-kicker"><ScanLine size={15}/> SPOT THE CELLS</div><h3>Train your eye in 30 seconds</h3>
+            <p>Choose the class shown. This practice round uses generated illustrations and does not measure clinical accuracy.</p>
+            <div className="game-row"><div className="game-cell" aria-label={`Illustration: ${gameCell}`}><span className={`game-cell__shape game-cell__shape--${gameCell}`}/></div><div className="game-stats"><b>{gameStarted && gameTime > 0 ? `${gameTime}s left` : gameStarted ? "Round complete" : "Ready when you are"}</b><span>Correct answers: {gameScore}</span></div><button className="feature-button" type="button" onClick={gameStarted && gameTime > 0 ? () => { setGameCell(sampleCells[Math.floor(Math.random() * sampleCells.length)]!.kind); } : startGame}>{gameStarted && gameTime > 0 ? "Skip cell" : "Start round"}</button></div>
+            <div className="game-answers">{(["rbc", "wbc", "platelet"] as const).map((kind) => <button key={kind} type="button" disabled={!gameStarted || gameTime <= 0} onClick={() => answerGame(kind)}>{flashcards[kind].name}</button>)}</div>
+          </section>
+        </div>
+        <section className="report-card">
+          <div><div className="feature-kicker"><FileImage size={15}/> PLAIN LANGUAGE REPORT</div><h3>Sample report card</h3><p>Counts below are from the illustrative sample only. Clinical reference ranges need validated inputs and context, so this demo does not flag diagnosis.</p></div>
+          <div className="report-counts"><span><b>18</b>RBC examples</span><span><b>3</b>WBC examples</span><span><b>6</b>Platelet examples</span></div>
+          <button className="feature-button" type="button" onClick={() => window.print()}>Export / print PDF</button>
+        </section>
       </section>
 
       <section id="dataset" className="dataset-section section-wrap">
